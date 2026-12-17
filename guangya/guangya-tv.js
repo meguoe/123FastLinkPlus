@@ -15,6 +15,47 @@
   const validName = name => typeof name === 'string' && !!name.trim() && name === name.trim() && !/[<>:"/\\|?*\x00-\x1f]/.test(name) && !/[. ]$/.test(name) && name !== '.' && name !== '..';
   const idOf = file => String(file?.fileId ?? file?.id ?? '');
   const nameOf = file => String(file?.fileName ?? file?.name ?? '');
+  const subtitle = /\.(srt|ass|ssa|vtt|sup|pgs|idx|sub)$/i;
+  const isVideo = file => !subtitle.test(nameOf(file)) && (file.fileType === 2 || video.test(nameOf(file)));
+  const fold = value => value.normalize('NFC').toLowerCase();
+  const stem = name => name.replace(/\.[^.]+$/, '');
+  const parts = item => [item, ...(item.sidecars || [])];
+
+  // Index only siblings. Even unselected/small videos can own a longer or ambiguous prefix.
+  function subtitleIndex(files) {
+    const owners = new Map(), names = new Set(), byVideo = new Map();
+    for (const file of files) {
+      if (Number(file.resType) !== 1) continue;
+      const name = fold(nameOf(file));
+      if (subtitle.test(name)) names.add(name);
+      if (!isVideo(file)) continue;
+      const key = stem(name);
+      owners.set(key, owners.has(key) ? null : idOf(file));
+    }
+    for (const file of files) {
+      const name = nameOf(file);
+      if (Number(file.resType) !== 1 || !subtitle.test(name)) continue;
+      let prefix = stem(name);
+      if (/\.(idx|sub)$/i.test(name) && !names.has(fold(prefix) + (/\.idx$/i.test(name) ? '.sub' : '.idx'))) continue;
+      while (prefix) {
+        const owner = owners.get(fold(prefix));
+        if (owner !== undefined) {
+          if (owner) {
+            if (!byVideo.has(owner)) byVideo.set(owner, []);
+            byVideo.get(owner).push({ file, suffix: name.slice(prefix.length) });
+          }
+          break;
+        }
+        const split = Math.max(prefix.lastIndexOf('.'), prefix.lastIndexOf('-'), prefix.lastIndexOf('_'), prefix.lastIndexOf(' '));
+        if (split < 0) break;
+        const tag = prefix.slice(split + 1);
+        if (tag ? !/^\S{1,16}$/u.test(tag) : prefix.length === stem(name).length) break;
+        prefix = prefix.slice(0, split);
+      }
+    }
+    return byVideo;
+  }
+
   function stripMovieSiteTags(value) {
     return String(value || '').replace(/(?:【[^】]*(?:https?:\/\/|www\.|(?:[a-z0-9-]+\.)+(?:com|net|org|cn|edu|gov|info|biz|io|co|me|tv|cc|vip|top|xyz|site|online|club|live|app|pro|mobi|ai|cloud|fun|link|wiki|name|work|store|shop|tech|dev|icu|one|video|movie))[^】]*】|\[[^\]]*(?:https?:\/\/|www\.|(?:[a-z0-9-]+\.)+(?:com|net|org|cn|edu|gov|info|biz|io|co|me|tv|cc|vip|top|xyz|site|online|club|live|app|pro|mobi|ai|cloud|fun|link|wiki|name|work|store|shop|tech|dev|icu|one|video|movie))[^\]]*\]|『[^』]*(?:https?:\/\/|www\.|(?:[a-z0-9-]+\.)+(?:com|net|org|cn|edu|gov|info|biz|io|co|me|tv|cc|vip|top|xyz|site|online|club|live|app|pro|mobi|ai|cloud|fun|link|wiki|name|work|store|shop|tech|dev|icu|one|video|movie))[^』]*』)/ig, ' ');
   }
@@ -190,15 +231,19 @@
         const newName = match && (isMovie || info.label) ? fields.map(field => values[field]).filter(Boolean).join('.') + info.extension : '';
         const seasonName = isMovie ? '' : `Season ${Number(info.season || 1)}`;
         let error = !match ? '未匹配 TMDB' : !isMovie && !info.label ? '缺少 SxxExx 季集信息' : '';
-        if (!idOf(entry.file) || ids.has(idOf(entry.file))) error = '文件编号缺失或重复';
-        ids.add(idOf(entry.file));
         if (newName && (!title || !/^[1-9]\d*$/.test(String(match.id)) || !validName(newName) || !validName(folderName))) error = '目标名称或 TMDB 编号无效';
         const item = { ...entry, group, newName, folderName, seasonName, error, path: newName ? [folderName, seasonName, newName].filter(Boolean).join('/') : '' };
         items.push(item);
-        if (item.path) {
-          const previous = targets.get(item.path);
+        item.sidecars = (entry.sidecars || []).map(side => ({ ...side, newName: newName ? stem(newName) + side.suffix : '' }));
+        for (const part of parts(item)) {
+          if (!idOf(part.file) || ids.has(idOf(part.file))) item.error = '文件编号缺失或重复';
+          ids.add(idOf(part.file));
+          if (!part.newName) continue;
+          if (!validName(part.newName)) item.error = '目标名称或 TMDB 编号无效';
+          const path = fold([folderName, seasonName, part.newName].filter(Boolean).join('/'));
+          const previous = targets.get(path);
           if (previous) { previous.error = item.error = '目标路径重复'; }
-          targets.set(item.path, item);
+          targets.set(path, item);
         }
       }
     }
@@ -336,14 +381,14 @@
         const id = idOf(directory);
         if (visited.has(id)) return;
         visited.add(id);
-        const children = await listFiles(id, request, signal);
+        const children = await listFiles(id, request, signal), subtitles = subtitleIndex(children);
         for (const file of children) {
           if (Number(file.resType) === 2) { await walk(file, `${sourceDirectory}/${nameOf(file)}`); continue; }
           if (visited.has(idOf(file))) continue;
           visited.add(idOf(file));
           const size = Number(file.fileSize ?? file.size ?? file.fileSizeByte ?? file.file_size ?? 0);
-          if ((file.fileType === 2 || video.test(nameOf(file))) && size > minimumVideoSize) {
-            entries.push({ file, sourcePath: `${sourceDirectory}/${nameOf(file)}`, info: parseEpisode(nameOf(file), nameOf(folder)) });
+          if (isVideo(file) && size > minimumVideoSize) {
+            entries.push({ file, sidecars: subtitles.get(idOf(file)) || [], sourcePath: `${sourceDirectory}/${nameOf(file)}`, info: parseEpisode(nameOf(file), nameOf(folder)) });
             onProgress(`正在扫描 ${nameOf(folder)} · ${entries.length} 集`);
           }
         }
@@ -367,20 +412,33 @@
 
   async function scanMovies(resources, { request, tmdb, signal, onProgress, onUpdate }) {
     const groups = [], visited = new Set();
-    async function walk(resource, path, ancestors = []) {
+    const selectedParents = new Map();
+    async function walk(resource, path, ancestors = [], subtitles) {
       signal?.throwIfAborted();
       const id = idOf(resource);
       if (!id || !nameOf(resource) || ![1, 2].includes(Number(resource.resType))) throw Error('请选择有效的电影文件或文件夹');
       if (visited.has(id)) return;
       visited.add(id);
       if (Number(resource.resType) === 2) {
-        for (const child of await listFiles(id, request, signal)) await walk(child, [...path, nameOf(resource)], [resource, ...ancestors]);
+        const children = await listFiles(id, request, signal), index = subtitleIndex(children);
+        for (const child of children) await walk(child, [...path, nameOf(resource)], [resource, ...ancestors], index);
         return;
       }
       const size = Number(resource.fileSize ?? resource.size ?? resource.fileSizeByte ?? resource.file_size ?? 0);
-      if (!(resource.fileType === 2 || video.test(nameOf(resource))) || !(size > minimumVideoSize)) return;
+      if (!isVideo(resource) || !(size > minimumVideoSize)) return;
+      if (!subtitles) {
+        if (resource.parentId == null) throw Error('电影来源目录未知，请重新选择文件或选择文件夹');
+        const parent = String(resource.parentId);
+        if (!selectedParents.has(parent)) {
+          const siblings = await listFiles(parent, request, signal);
+          selectedParents.set(parent, { names: new Map(siblings.map(f => [idOf(f), nameOf(f)])), index: subtitleIndex(siblings) });
+        }
+        const listing = selectedParents.get(parent);
+        if (listing.names.get(id) !== nameOf(resource)) throw Error('源文件已变化，请重新扫描');
+        subtitles = listing.index;
+      }
       const entry = {
-        file: resource, sourcePath: [...path, nameOf(resource)].join('/'),
+        file: resource, sidecars: subtitles.get(id) || [], sourcePath: [...path, nameOf(resource)].join('/'),
         sourceDirName: ancestors[0] ? nameOf(ancestors[0]) : '',
         sourceAncestors: ancestors.map(ancestor => ({ id: idOf(ancestor), name: nameOf(ancestor) })),
         info: parseMovie(nameOf(resource), path),
@@ -444,46 +502,54 @@
       directories.set(cacheKey, idOf(entry));
       return idOf(entry);
     }
-    async function moveTvBatch(first, targetId) {
-      const key = JSON.stringify([first.folderName, first.seasonName]);
+    const inPlace = (item, targetId) => parts(item).every(part => String(part.file.parentId ?? '') === targetId && nameOf(part.file) === part.newName);
+    const confirmed = (item, files) => parts(item).every(part => files.some(file => idOf(file) === idOf(part.file) && nameOf(file) === part.newName));
+    const conflict = (part, files) => files.some(file => idOf(file) !== idOf(part.file) && [part.newName, nameOf(part.file)].some(name => fold(name) === fold(nameOf(file))));
+    async function moveBatch(first, targetId) {
+      const key = isMovie ? idOf(first.file) : JSON.stringify([first.folderName, first.seasonName]);
       if (batches.has(key)) return batches.get(key);
-      const items = current.items.filter(item => !item.error && !(String(item.file.parentId ?? '') === targetId && nameOf(item.file) === item.newName) && item.folderName === first.folderName && item.seasonName === first.seasonName);
+      const items = isMovie ? [first] : current.items.filter(item => !item.error && !inPlace(item, targetId) && item.folderName === first.folderName && item.seasonName === first.seasonName);
       const batch = { errors: new Map() };
       batches.set(key, batch);
       try {
         const targetFiles = await listFiles(targetId, request), sources = new Map(), moving = [];
         batch.files = targetFiles;
+        // Preflight each video and its subtitles together, including intermediate move names.
+        const reserved = new Map();
         for (const item of items) {
           if (shouldStop()) { batch.stopped = true; return batch; }
           try {
-            if (targetFiles.some(file => idOf(file) !== idOf(item.file) && [item.newName, nameOf(item.file)].includes(nameOf(file)))) throw Error('目标目录已有同名文件，已跳过以避免覆盖');
-            const existing = targetFiles.find(file => idOf(file) === idOf(item.file));
-            if (existing) {
-              if (![nameOf(item.file), item.newName].includes(nameOf(existing))) throw Error('文件名称已变化，请重新扫描');
-              continue;
+            for (const part of parts(item)) {
+              if (conflict(part, targetFiles)) throw Error('目标目录已有同名文件，已跳过以避免覆盖');
+              const existing = targetFiles.find(file => idOf(file) === idOf(part.file));
+              if (existing) {
+                if (![nameOf(part.file), part.newName].includes(nameOf(existing))) throw Error('文件名称已变化，请重新扫描');
+              } else {
+                const parent = String(part.file.parentId);
+                if (!sources.has(parent)) sources.set(parent, await listFiles(parent, request));
+                const source = sources.get(parent).find(file => idOf(file) === idOf(part.file));
+                if (!source || nameOf(source) !== nameOf(part.file)) throw Error('源文件已变化，请重新扫描');
+                moving.push({ item, part });
+              }
+              for (const name of [nameOf(part.file), part.newName].map(fold)) {
+                const previous = reserved.get(name);
+                if (previous && previous.part !== part) {
+                  batch.errors.set(previous.item, '同批文件名冲突，无法安全移动');
+                  batch.errors.set(item, '同批文件名冲突，无法安全移动');
+                }
+                reserved.set(name, { item, part });
+              }
             }
-            const parent = String(item.file.parentId);
-            if (!sources.has(parent)) sources.set(parent, await listFiles(parent, request));
-            const source = sources.get(parent).find(file => idOf(file) === idOf(item.file));
-            if (!source || nameOf(source) !== nameOf(item.file)) throw Error('源文件已变化，请重新扫描');
-            moving.push(item);
           } catch (error) { batch.errors.set(item, error.message); }
         }
-        // Files keep their original names during the batch move; reject duplicate originals too.
-        const originals = new Map();
-        for (const item of moving) {
-          const name = nameOf(item.file), previous = originals.get(name);
-          if (previous) { batch.errors.set(previous, '同批原文件名重复，无法安全移动'); batch.errors.set(item, '同批原文件名重复，无法安全移动'); }
-          originals.set(name, item);
-        }
-        const ready = moving.filter(item => !batch.errors.has(item));
+        const ready = moving.filter(({ item }) => !batch.errors.has(item));
         if (shouldStop()) { batch.stopped = true; return batch; }
         if (ready.length) {
-          const data = await post(request, '/userres/v1/file/move_file', { fileIds: ready.map(item => idOf(item.file)), parentId: targetId });
+          const data = await post(request, '/userres/v1/file/move_file', { fileIds: ready.map(({ part }) => idOf(part.file)), parentId: targetId });
           await waitTask(data, request, pause);
           const moved = await listFiles(targetId, request);
           batch.files = moved;
-          for (const item of ready) if (!moved.some(file => idOf(file) === idOf(item.file))) batch.errors.set(item, '移动结果未确认，请刷新后核对');
+          for (const { item, part } of ready) if (!moved.some(file => idOf(file) === idOf(part.file))) batch.errors.set(item, '移动结果未确认，请刷新后核对');
         }
       } catch (error) {
         // A failed/unknown batch must not be resubmitted one file at a time.
@@ -500,38 +566,30 @@
       try {
         const showId = await ensureDirectory(parentId, item.folderName);
         const targetId = isMovie ? showId : await ensureDirectory(showId, item.seasonName);
-        if (String(item.file.parentId ?? '') === targetId && nameOf(item.file) === item.newName) {
+        if (inPlace(item, targetId)) {
           destinations.set(item, targetId);
           unchanged++; result.skipped++; update('skipped', '已在目标位置且名称正确，无需移动或重命名');
           continue;
         }
-        let targetFiles;
-        if (isMovie) {
-          targetFiles = await listFiles(targetId, request);
-          if (targetFiles.some(file => idOf(file) !== idOf(item.file) && [item.newName, nameOf(item.file)].includes(nameOf(file)))) throw Error('目标目录已有同名文件，已跳过以避免覆盖');
-          if (!targetFiles.some(file => idOf(file) === idOf(item.file))) {
-            const parent = String(item.file.parentId);
-            const source = (await listFiles(parent, request)).find(file => idOf(file) === idOf(item.file));
-            if (!source || nameOf(source) !== nameOf(item.file)) throw Error('源文件已变化，请重新扫描');
-            const data = await post(request, '/userres/v1/file/move_file', { fileIds: [idOf(item.file)], parentId: targetId });
-            await waitTask(data, request, pause);
-            targetFiles = await listFiles(targetId, request);
-            if (!targetFiles.some(file => idOf(file) === idOf(item.file))) throw Error('移动结果未确认，请刷新后核对');
-          }
-        } else {
-          const batch = await moveTvBatch(item, targetId);
-          if (batch.stopped) { result.pending = current.items.length - index; break; }
-          if (batch.errors.has(item)) throw Error(batch.errors.get(item));
-          targetFiles = nameOf(item.file) === item.newName ? batch.files : await listFiles(targetId, request);
+        const batch = await moveBatch(item, targetId);
+        if (batch.stopped) { result.pending = current.items.length - index; break; }
+        if (batch.errors.has(item)) throw Error(batch.errors.get(item));
+        const bundle = parts(item);
+        const targetFiles = bundle.every(part => nameOf(part.file) === part.newName) ? batch.files : await listFiles(targetId, request);
+        const renames = [];
+        for (const part of bundle) {
+          if (conflict(part, targetFiles)) throw Error('目标目录已有同名文件，已跳过以避免覆盖');
+          const moved = targetFiles.find(file => idOf(file) === idOf(part.file));
+          if (!moved) throw Error('目标文件缺失，请刷新后核对');
+          if (![nameOf(part.file), part.newName].includes(nameOf(moved))) throw Error('文件名称已变化，请重新扫描');
+          if (nameOf(moved) !== part.newName) renames.push(part);
         }
-        if (!isMovie && targetFiles.some(file => idOf(file) !== idOf(item.file) && [item.newName, nameOf(item.file)].includes(nameOf(file)))) throw Error('目标目录已有同名文件，已跳过以避免覆盖');
-        const moved = targetFiles.find(file => idOf(file) === idOf(item.file));
-        if (!moved) throw Error('目标文件缺失，请刷新后核对');
-        if (![nameOf(item.file), item.newName].includes(nameOf(moved))) throw Error('文件名称已变化，请重新扫描');
-        if (nameOf(moved) !== item.newName) {
-          const data = await post(request, '/userres/v1/file/rename', { fileId: idOf(item.file), newName: item.newName });
+        for (const part of renames) {
+          if (shouldStop()) throw Error('已停止，请重新扫描核对视频和字幕');
+          const data = await post(request, '/userres/v1/file/rename', { fileId: idOf(part.file), newName: part.newName });
           await waitTask(data, request, pause);
         }
+        if (bundle.length > 1 && !confirmed(item, renames.length ? await listFiles(targetId, request) : targetFiles)) throw Error('视频或字幕名称未确认，请刷新后核对');
         destinations.set(item, targetId);
         result.success++; update('success');
       } catch (error) { result.failed++; update('failed', error.message); }
@@ -547,7 +605,8 @@
         visited.add(id);
         for (const file of await listFiles(id, request)) {
           if (Number(file.resType) === 2) { if (!await safeToDelete(idOf(file))) return false; }
-          else if (file.fileType === 2 || video.test(nameOf(file))) {
+          else if (subtitle.test(nameOf(file))) return false;
+          else if (isVideo(file)) {
             const size = Number(file.fileSize ?? file.size ?? file.fileSizeByte ?? file.file_size ?? NaN);
             if (!Number.isFinite(size) || size > minimumVideoSize) return false;
           }
@@ -571,7 +630,7 @@
           for (const item of current.items.filter(item => item.group === group)) {
             const targetId = destinations.get(item);
             if (!targets.has(targetId)) targets.set(targetId, await listFiles(targetId, request));
-            if (!targets.get(targetId).some(file => idOf(file) === idOf(item.file) && nameOf(file) === item.newName)) throw Error('目标文件或名称未确认，原目录已保留');
+            if (!confirmed(item, targets.get(targetId))) throw Error('目标文件或名称未确认，原目录已保留');
           }
           if (isMovie) {
             const ancestors = first.sourceAncestors || [];
@@ -587,7 +646,7 @@
               if (Number(source.resType) !== 2) throw Error('原目录编号或类型无效');
               if (dir.name && nameOf(source) !== dir.name) throw Error('原目录名称已变化，已保留');
               visited.clear();
-              if (!await safeToDelete(dir.id)) { retain('目录包含整理目标或未整理视频，已保留', dir.name || sourceName); break; }
+              if (!await safeToDelete(dir.id)) { retain('目录包含整理目标或未整理视频或字幕，已保留', dir.name || sourceName); break; }
               if (shouldStop()) { retain('已停止，保留原目录', dir.name || sourceName); break; }
               await removeDir(dir.id, dir.parent);
             }
@@ -619,7 +678,7 @@
                 continue;
               }
               visited.clear();
-              if (!await safeToDelete(candidateId)) { retain('目录包含整理目标或未整理视频，已保留', label); continue; }
+              if (!await safeToDelete(candidateId)) { retain('目录包含整理目标或未整理视频或字幕，已保留', label); continue; }
               if (shouldStop()) { retain('已停止，保留原目录', label); break; }
               await removeDir(candidateId, candidateParent);
             } catch (error) { cleanup.failed.push({ folder: label, reason: error.message }); }
@@ -758,7 +817,7 @@
         if (!scanned) {
           controller = new AbortController();
           const signal = controller.signal;
-          groups = await scan(folders, { request, tmdb: getTmdb(), signal,
+          groups = await scan(folders.map(file => file.parentId == null ? { ...file, parentId } : file), { request, tmdb: getTmdb(), signal,
             onProgress(text) { summary.textContent = text; },
             onUpdate(nextGroups) {
               if (signal.aborted || destroyed || !modal.element.isConnected) return;
@@ -976,6 +1035,12 @@
             if (item.error) target.dataset.detailsError = '';
             tooltips.push(window.__guangyaNativeUI.mountTooltip(target, { text: item.error ? `已跳过：${item.error}` : item.newName, title: item.sourcePath || `${nameOf(group.folder)}/${nameOf(item.file)}` }));
             row.append(target); rows.append(row);
+            for (const side of item.sidecars) {
+              const subRow = document.createElement('div'); subRow.dataset.detailsRow = ''; subRow.setAttribute('role', 'listitem');
+              const sub = document.createElement('span'); sub.dataset.detailsTarget = '';
+              tooltips.push(window.__guangyaNativeUI.mountTooltip(sub, { text: (item.error ? '字幕已跳过：' : '字幕：') + (side.newName || nameOf(side.file)), title: nameOf(side.file) }));
+              subRow.append(sub); rows.append(subRow);
+            }
           };
           section.append(rows);
           for (const item of [...items].sort((a, b) => Number(a.info.episode || Infinity) - Number(b.info.episode || Infinity) || nameOf(a.file).localeCompare(nameOf(b.file), 'zh-CN', { numeric: true }))) addRow(item);
@@ -1029,6 +1094,8 @@
         const target = document.createElement('span'); target.dataset.tvTarget = ''; target.setAttribute('role', 'cell');
         target.dataset.tvPending = String(!complete);
         target.textContent = !complete ? `待扫描${mediaName}` : group.folderName ? [group.folderName, seasonSummary(group)].filter(Boolean).join('｜') : group.error || '未匹配';
+        const subtitleCount = group.entries?.reduce((sum, entry) => sum + (entry.sidecars?.length || 0), 0);
+        if (subtitleCount) target.textContent += ' · 字幕文件 ' + subtitleCount;
         if (complete && group.match && group.folderName) {
           const text = target.textContent; target.replaceChildren();
           detailLinks.push(window.__guangyaNativeUI.mountTooltip(target, { text, onClick: () => showDetails(group) }));
