@@ -1,20 +1,17 @@
 # 光鸭云盘注入脚本：任务进度与接续说明
 
+## 修复光鸭 1.1.5 冷启动误判并更新安装版（2026-12-28）
+
+- 日志与实机复现确认，1.1.5（1013，Electron 45.6.2）冷启动首次连接时已有 `process`，但 `execPath` 仍是 `undefined`。启动器仅在路径尚未初始化时等待主进程入口暂停，注入前必须精确匹配官方可执行文件路径；已有路径不匹配时直接拒绝。
+- 新增离线反例在旧代码上复现报错，修复后覆盖新旧冷启动、已运行、路径错误及暂停后路径缺失。全部 JS/MJS 语法、原生启动器语法、`scripts/check-*.mjs`、磁力和剪贴板自检、差异空白检查通过。
+- 在刚以原启动参数冷启动、仍等待调试器的光鸭进程上用修复版 `--attach` 验证入口校验、bootstrap 和首页注入成功。旧助手已备份到 `dist/backups/20261228-before-1.1.5/光鸭云助手.app`，已替换 `/Applications/光鸭云助手.app`，新旧签名校验通过，安装版与构建包一致。安装版内置脚本再次 `--attach` 返回 `installed=true`、`homeActive=true`。未从 Finder 双击完整冷启动，未执行真实云盘写入。
+- 1.1.5 的 `app.asar/out/main/index.cjs` 已在主窗口关闭时先退出全屏，再于 `leave-full-screen` 后隐藏，已移除助手旧补丁及对应检查。实机窗口关闭接口触发后确认已退出全屏且窗口隐藏。渲染端模拟 Cmd+W 未触发关闭，系统按键复测因窗口已在全屏而跳过，实际快捷键及是否残留黑屏 Space 尚未目视确认。
+
 ## 电影和剧集整理同步外挂字幕（2026-12-17）
 
 - 两种整理入口均先按同一目录及最长匹配基名关联外挂字幕，单选电影也会查同目录；字幕随视频移动、随新基名重命名，原语言/变体后缀和扩展名不变。预览展示字幕文件数和文件名；不跨目录猜配，成对处理 IDX/SUB。
 - 目标有冲突先跳过对应组；清理原目录前核对目标视频和字幕的编号及最终名称，并保留仍有字幕的原目录。未处理或历史已漏掉的字幕不会自动补迁；其他原目录清理规则不变。
 - `node scripts/check-tv-subtitles.mjs` 覆盖扫描、预览计划、移动/改名、冲突、结果未确认和残留保护；旧版对照在预览计划无字幕处失败。全组 `scripts/check-*.mjs`、JS/MJS 语法和差异空白检查通过。仅离线模拟；未重启或注入光鸭、未更新安装版、未改动真实网盘。
-
-## 主窗口全屏关闭只回窗口化（2026-11-26）
-
-- 由安装包 `app.asar/out/main/index.cjs` 与实机日志确认：光鸭 1.1.3 在 macOS 关闭主窗口只 `preventDefault` 加 `hide()`（日志 "Main window hidden instead of closing on macOS"），全屏窗口隐藏后其 Space 会留成黑屏。
-- 新增 `guangya-window-guard.mjs`，只接管 `main.html` 主窗口自身的 `hide()`：全屏时改 `setFullScreen(false)` 并保留窗口，同时恢复 `excludedFromShownWindowsMenu`；非全屏隐藏与官方 close 处理不变。启动流程在剪贴板适配之后调用，返回 `windowGuardInstalled`，运行中新建的主窗口加载完成后补齐保护。
-- 源码 `--attach` 返回 `windowGuardInstalled=true`、`guardedWindows=1`；复验主窗口已挂自有 `hide`，非全屏隐藏正常，验证后已还原窗口可见性。全屏 Cmd+W 的界面结果待用户验收。
-- 新增 `scripts/check-window-guard.mjs`（全屏/非全屏、非主窗口、运行中新建窗口、重复注入、销毁与 dispose）。全部 JS/MJS 语法、`scripts/check-*.mjs`、磁力及剪贴板自检、`git diff --check` 通过；`dist/光鸭云助手.app` 已用内置 Node 重建，签名及内置脚本一致性校验通过。
-- 用户确认后备份旧助手至 `dist/backups/20261126-window-guard-0f73f1bf/光鸭云助手.app`，并替换 `/Applications/光鸭云助手.app`；安装后签名、bundle id、内置 Node v24.22.1 及全部脚本字节一致性校验通过。未重启客户端，冷启动与全屏 Cmd+W 界面结果待用户验收。
-- 未覆盖：`destroy()` 路径（退出登录、退出应用）在全屏销毁窗口；播放器窗口的全屏关闭。
-- `AGENTS.md` 已补充规则：光鸭升级后复查主窗口全屏关闭是否已由上游修复，确认修复后移除 `guangya-window-guard.mjs`、注入调用与对应检查。
 
 ## 更新已安装助手，恢复光鸭 1.1.3 注入（2026-11-25）
 

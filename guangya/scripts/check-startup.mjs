@@ -47,6 +47,44 @@ run = await check({ quitFailure: true }); await assert.rejects(run.result, /quit
 run = await check({ failure: Error('occupied or timeout') });
 await assert.rejects(run.result, /occupied or timeout/); assert.deepEqual(run.calls, ['probe']);
 
+// Exercise both Inspector checks without starting Electron or touching local settings.
+const bootstrap = source.slice(source.indexOf("  await send('Runtime.enable')"), source.indexOf('  let windows;'));
+assert.ok(bootstrap.includes('Runtime.runIfWaitingForDebugger'));
+const executable = '/Applications/光鸭云盘.app/Contents/MacOS/光鸭云盘';
+async function inspect(initial, paused, expectedError) {
+  const events = [];
+  const runtime = vm.createContext(initial ? { process: initial } : {});
+  const scope = vm.createContext({
+    executable, injection: 'hook', console: { log() {} }, setTimeout, clearTimeout,
+    async send(method) {
+      events.push(method);
+      if (method === 'Runtime.runIfWaitingForDebugger') {
+        runtime.process = { execPath: paused };
+        scope.onPaused();
+      }
+    },
+    async evaluate(expression) {
+      if (expression === 'hook') return events.push('hook');
+      return vm.runInContext(expression, runtime);
+    },
+  });
+  const result = vm.runInContext(`(async () => { ${bootstrap} })()`, scope);
+  if (expectedError) await assert.rejects(result, expectedError);
+  else await result;
+  return events;
+}
+const cold = ['Runtime.enable', 'Debugger.enable', 'Runtime.runIfWaitingForDebugger'];
+for (const initial of [undefined, {}]) {
+  assert.deepEqual(await inspect(initial, executable), [...cold, 'hook', 'Debugger.resume', 'Debugger.disable']);
+  for (const path of [undefined, '/other']) {
+    assert.deepEqual(await inspect(initial, path, /Inspector 目标/), cold);
+  }
+}
+assert.deepEqual(await inspect({ execPath: executable }), ['Runtime.enable']);
+for (const execPath of ['/other', '', null]) {
+  assert.deepEqual(await inspect({ execPath }, undefined, /Inspector 目标/), ['Runtime.enable']);
+}
+
 const calls = [];
 const makeWindow = (name, minimized = false, destroyed = false) => ({
   isDestroyed: () => destroyed,
@@ -66,4 +104,4 @@ assert.equal(vm.runInContext('bringAppToFront()', context), true);
 assert.deepEqual(calls.splice(0), ['login:show', 'app:focus', 'login:focus']);
 windows = [makeWindow('tools')];
 assert.equal(vm.runInContext('bringAppToFront()', context), false); assert.deepEqual(calls, []);
-console.log('启动分流、退出失败/超时保护、前台窗口选择离线检查通过');
+console.log('启动分流、Inspector 冷启动与目标校验、退出失败/超时保护、前台窗口选择离线检查通过');

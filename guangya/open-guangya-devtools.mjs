@@ -4,7 +4,6 @@ import os from 'node:os';
 import { access, readFile } from 'node:fs/promises';
 import { installTmdbBridge } from './guangya-tmdb-bridge.mjs';
 import { installAppMenu } from './guangya-app-menu.mjs';
-import { installMainWindowFullscreenGuard } from './guangya-window-guard.mjs';
 import { installCloudTreeWorkerFix, normalizeMagnetLinks, openMagnetLinks } from './guangya-magnet.mjs';
 import { extendShareClipboard, restrictMagnetClipboard, locateMagnetClipboard, installMagnetClipboard } from './guangya-clipboard.mjs';
 
@@ -272,14 +271,10 @@ async function evaluate(expression, awaitPromise = false) {
 }
 try {
   await send('Runtime.enable');
-  let alreadyRunning = false;
-  try {
-    if (await evaluate('process.execPath') !== executable) throw new Error('Inspector 目标不是光鸭云盘');
-    alreadyRunning = true;
-  } catch (error) {
-    if (!error.message.includes('process is not defined')) throw error;
-  }
-  if (!alreadyRunning) {
+  // Electron 45 exposes process before execPath is initialized at --inspect-brk.
+  const initialPath = await evaluate('globalThis.process?.execPath');
+  if (initialPath !== undefined && initialPath !== executable) throw new Error('Inspector 目标不是光鸭云盘');
+  if (initialPath === undefined) {
     await send('Debugger.enable');
     const paused = new Promise((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error('等待主进程入口暂停超时')), 10000);
@@ -287,7 +282,7 @@ try {
     });
     await send('Runtime.runIfWaitingForDebugger');
     await paused;
-    if (await evaluate('process.execPath') !== executable) throw new Error('Inspector 目标不是光鸭云盘');
+    if (await evaluate('globalThis.process?.execPath') !== executable) throw new Error('Inspector 目标不是光鸭云盘');
     console.log(await evaluate(injection));
     await send('Debugger.resume');
     await send('Debugger.disable');
@@ -326,9 +321,6 @@ try {
   if (!clipboard?.clipboardMagnetOnly) throw Error('原生剪贴板磁力限制未安装');
   if (!clipboard?.clipboardShareId) throw Error('原生剪贴板 shareId 识别未安装');
   console.log(JSON.stringify(clipboard));
-  const windowGuard = await evaluate(`(${installMainWindowFullscreenGuard.toString()})()`);
-  if (!windowGuard?.windowGuardInstalled) throw Error('主窗口全屏关闭保护未安装');
-  console.log(JSON.stringify(windowGuard));
   // A link click in an already running app only opens the resolver; do not reinject active dialogs.
   if (!magnetLinks.length || !attach) {
     console.log(JSON.stringify(await evaluate(`(${installAppMenu.toString()})()`)));
